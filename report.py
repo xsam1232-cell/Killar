@@ -1,84 +1,101 @@
-import asyncio, time
-import config as C, http_client, proxy
+from datetime import datetime, timezone
 
-E = C.EMOJI
-_bin: dict[str, str] = {}
+import config
 
-def utc(): return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+TOP = "┏━━━━━━━━━━━━━━━━━━━"
+MID = "┠───────────────────"
 
-async def binfo(c):
-    b6 = c.pan[:6]
-    if b6 in _bin: return _bin[b6]
-    try:
-        r = await http_client.req("GET", f"https://lookup.binlist.net/{b6}",
-                                  headers={"Accept-Version":"3"}, timeout=5)
-        if r.status != 200: raise Exception()
-        j = await r.json()
-        v = " • ".join(x for x in [j.get("bank",{}).get("name"),
-            (j.get("country") or {}).get("emoji","")+(j.get("country") or {}).get("alpha2","")] if x)
-    except Exception:
-        v = ""
-    if len(_bin) < C.BIN_CAP: _bin[b6] = v
-    return v
+LIVE = "LIVE"
+DEAD = "DEAD"
+BLOCKED = "ALREADY BLOCKED"
+RETRY = "RETRY"
+ERR = "ERROR"
 
-def report(c, r, amount, info):
-    owner = C.OWNER or "Samx4444"
-    L = [E["top"], f'{E["owner"]} <a href="https://t.me/{owner}">@{owner}</a>',
-         E["sep"], C.BANNER.get(r["status"], r["status"]),
-         f'{E["card"]} <code>{c.raw()}</code>',
-         f'{E["bank"]} {c.brand}' + (f" • {info}" if info else "")]
-    if r["status"] in ("LIVE","KILLED"): L.append(f'{E["money"]} <b>${amount/100:.2f}</b>')
-    if r.get("code"): L.append(f'{E["code"]} <code>{r["code"]}</code>')
-    if r.get("msg"):  L.append(f'{E["msg"]} {r["msg"]}')
-    if r.get("otp"):  L.append(f'{E["link"]} {r["otp"]}')
-    L += [f'{E["ms"]} <b>{r["ms"]} ms</b>', f'{E["key"]} <code>{r["key"]}</code>',
-          f'{E["proxy"]} {proxy.show()}', f'{E["clock"]} {utc()}', E["bottom"]]
-    return "\n".join(L)
+DEAD_CODES = {
+    "do_not_honor", "generic_decline", "card_declined", "insufficient_funds",
+    "incorrect_cvc", "invalid_cvc", "expired_card", "incorrect_number",
+    "invalid_number", "invalid_expiry_month", "invalid_expiry_year",
+    "processing_error", "call_issuer",
+}
+BLOCK_CODES = {
+    "pickup_card", "restricted_card", "lost_card", "stolen_card",
+    "velocity_exceeded", "card_not_supported", "currency_not_supported",
+    "transaction_not_allowed",
+}
+RETRY_CODES = {"fraudulent", "authentication_required", "approve_with_id", "try_again_later"}
 
-def flat(c, r):
-    return f"{c.raw()} | {r['status']} | {r.get('code','')} | {r.get('msg','')} | {r['ms']}ms"
 
-def split(t, n=3600):
-    o, cur = [], ""
-    for ln in t.split("\n"):
-        if len(cur)+len(ln)+1 > n: o.append(cur); cur = ""
-        cur += ln + "\n"
-    if cur: o.append(cur)
-    return o
+def ts() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-class Feed:
-    def __init__(self, msg, total):
-        self.msg, self.total = msg, total
-        self.q: asyncio.Queue = asyncio.Queue()
-        self.cnt: dict[str, int] = {}; self.done = 0
-        self.t0 = time.perf_counter(); self.closed = False
-        self.task = asyncio.create_task(self._run())
-    def add(self, s): self.cnt[s] = self.cnt.get(s,0)+1; self.done += 1
-    async def push(self, t): await self.q.put(t)
-    async def _status(self, final=False):
-        pct = int(self.done / max(1, self.total) * 100)
-        bar = E["bar"]*(pct//10) + E["empty"]*(10-pct//10)
-        head = f'{E["final"]} <b>FINAL</b>' if final else f'{E["feed"]} <b>LIVE</b>'
-        txt = (f"{head}\n{E['speed']} {self.done}/{self.total}\n"
-               f"{E['live']} {self.cnt.get('LIVE',0)+self.cnt.get('KILLED',0)}  "
-               f"{E['dead']} {self.cnt.get('DEAD',0)}  {E['already']} {self.cnt.get('ALREADY',0)}\n"
-               f"{bar} {pct}%")
-        try: await self.msg.edit_text(txt)
-        except Exception: pass
-    async def _run(self):
-        last = 0.0
-        while True:
-            try:
-                it = await asyncio.wait_for(self.q.get(), timeout=0.7)
-                try: await self.msg.answer(it, disable_web_page_preview=True)
-                except Exception: pass
-                await asyncio.sleep(C.SEND_GAP)
-            except asyncio.TimeoutError: pass
-            now = time.perf_counter()
-            if now - last > 1.0: last = now; await self._status()
-            if self.closed and self.q.empty(): break
-        await self._status(final=True)
-    async def close(self):
-        self.closed = True
-        try: await asyncio.wait_for(self.task, timeout=60)
-        except Exception: pass
+
+def classify(code: str, raw_status: str = "") -> str:
+    c = (code or "").lower()
+    s = (raw_status or "").lower()
+    if s in ("live", "charged", "succeeded"):
+        return LIVE
+    if s in ("dead", "blocked", "retry", "err", "error"):
+        return {"dead": DEAD, "blocked": BLOCKED, "retry": RETRY}.get(s, ERR)
+    if c in DEAD_CODES:
+        return DEAD
+    if c in BLOCK_CODES:
+        return BLOCKED
+    if c in RETRY_CODES:
+        return RETRY
+    return DEAD if c else ERR
+
+
+def badge(status: str) -> str:
+    return {
+        LIVE: "🟢 LIVE",
+        DEAD: "🔴 DEAD",
+        BLOCKED: "🟠 ALREADY BLOCKED",
+        RETRY: "🟡 RETRY",
+        ERR: "⚫ ERROR",
+    }.get(status, "⚫ ERROR")
+
+
+def _head(kind: str, owner) -> str:
+    name = getattr(owner, "username", None) or getattr(owner, "id", "?")
+    return (
+        f"{TOP}\n"
+        f"👑 @{name}\n"
+        f"{MID}\n"
+        f"{kind}\n"
+    )
+
+
+def _tail(px: str, ms: int) -> str:
+    return (
+        f"{MID}\n"
+        f"🌐 {px}\n"
+        f"⚡ {ms} ms\n"
+        f"🕒 {ts()}\n"
+        f"🤖 {config.BOT_NAME}"
+    )
+
+
+def chk_block(card: str, owner, px: str, status: str, code: str, msg: str, ms: int = 0) -> str:
+    st = classify(code, status)
+    return (
+        _head("✅ <b>CHECK</b>", owner)
+        + f"💳 <code>{card}</code>\n"
+        + f"{MID}\n"
+        + f"{badge(st)}\n"
+        + f"📟 {code or '-'}\n"
+        + f"💬 {(msg or '-')[:120]}\n"
+        + _tail(px, ms)
+    )
+
+
+def kill_block(card: str, owner, px: str, status: str, code: str, msg: str, ms: int = 0) -> str:
+    st = classify(code, status)
+    return (
+        _head("🔪 <b>KILL</b>", owner)
+        + f"💳 <code>{card}</code>\n"
+        + f"{MID}\n"
+        + f"{badge(st)}\n"
+        + f"📟 {code or '-'}\n"
+        + f"💬 {(msg or '-')[:120]}\n"
+        + _tail(px, ms)
+    )
