@@ -1,105 +1,102 @@
-import asyncio, logging
+import asyncio
+import logging
+import traceback
+
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
-from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
+from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import ErrorEvent
-import config as C, http_client, proxy, webserver, antisleep, weekly, storage
-from harvest import bootstrap, supervisor, revalidate, upgrade, seed
-import handlers_user, handlers_admin, callbacks
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+import config
+import storage
+import harvest
+import webserver
+import antisleep
+import weekly
+
+# ── ORDER IS THE FIX ──────────────────────────────────────────
+# admin PEHLE, user BAAD ME, callbacks SABSE LAST
+from handlers_admin import router as admin_router
+from handlers_user import router as user_router
+from callbacks import router as cb_router
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
 log = logging.getLogger("main")
 
-async def resolve_owner(bot):
-    if not C.OWNER or C.ADMIN_IDS: return
-    try:
-        chat = await bot.get_chat("@" + C.OWNER)
-        storage.grant(chat.id)
-        log.info("owner resolved %s -> %s", C.OWNER, chat.id)
-    except Exception as e:
-        log.warning("owner resolve fail: %s", e)
 
-async def notify_admins(bot):
-    for uid in list(storage.ADMIN_EXTRA | C.ADMIN_IDS):
-        try: await bot.send_message(uid, "✅ Bot started — admin ready")
-        except Exception: pass
+def build() -> Dispatcher:
+    dp = Dispatcher(storage=MemoryStorage())
 
-async def swap(bot):
-    p = proxy.stable()
-    if not p: return
-    try:
-        old = bot.session
-        bot.session = AiohttpSession(proxy=p)
-        await old.close()
-    except Exception: pass
-
-async def main():
-    if not C.BOT_TOKEN: raise SystemExit("BOT_TOKEN missing")
-    log.info("admins=%s names=%s", C.ADMIN_IDS, C.ADMIN_NAMES)
-
-    await webserver.start()
-    bot = Bot(C.BOT_TOKEN, session=AiohttpSession(),
-              default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-
-    me = None
-    for i in range(6):
-        try: me = await bot.get_me(); break
-        except Exception as e:
-            log.warning("get_me retry %d: %s", i, e); await asyncio.sleep(3)
-    if not me: raise SystemExit("Telegram reachable nahi")
-    log.info("up as @%s", me.username)
-
-    await resolve_owner(bot)
-    for _ in range(3):
-        try:
-            await bot.delete_webhook(drop_pending_updates=True)
-            log.info("webhook cleared"); break
-        except Exception as e:
-            log.warning("delete_webhook: %s", e); await asyncio.sleep(2)
-
-    dp = Dispatcher()
-    dp.include_router(handlers_user.router)
-    dp.include_router(handlers_admin.router)
-    dp.include_router(callbacks.router)
+    dp.include_router(admin_router)
+    dp.include_router(user_router)
+    dp.include_router(cb_router)
 
     @dp.errors()
-    async def on_error(event: ErrorEvent):
-        log.exception("handler error")
+    async def on_error(event: ErrorEvent) -> bool:
+        e = event.exception
+        tb = traceback.format_exception(type(e), e, e.__traceback__)
+        line = ""
+        for row in reversed(tb):
+            if "handlers_" in row or "/callbacks.py" in row:
+                line = row.strip()
+                break
+        if not line and len(tb) > 1:
+            line = tb[-2].strip()
+        log.error("HANDLER ERROR %s: %s || %s", type(e).__name__, e, line)
         try:
-            msg = getattr(event.update, "message", None)
+            upd = event.update
+            msg = upd.message or (upd.callback_query.message if upd.callback_query else None)
             if msg:
-                await msg.answer(f"🛠 <b>Error</b>\n<code>{type(event.exception).__name__}</code>")
-        except Exception: pass
+                await msg.answer(
+                    f"🛠 <b>Error</b>\n"
+                    f"<code>{type(e).__name__}: {e}</code>\n"
+                    f"<code>{line[:300]}</code>"
+                )
+        except Exception:
+            pass
+        return True
 
-    asyncio.create_task(webserver.watchdog())
-    asyncio.create_task(antisleep.loop(bot))
-    asyncio.create_task(proxy.ensure())
-    asyncio.create_task(proxy.health_loop())
-    asyncio.create_task(proxy.rotate_loop(lambda: swap(bot)))
-    asyncio.create_task(supervisor())
-    asyncio.create_task(revalidate())
-    asyncio.create_task(upgrade())
-    asyncio.create_task(weekly.loop(bot))
-    asyncio.create_task(notify_admins(bot))
+    return dp
 
-    async def boot():
-        n = await seed()
-        if n: log.info("seed +%d", n)
-        log.info("bootstrap -> %d", await bootstrap(3, 180))
-    asyncio.create_task(boot())
 
-    while True:
+async def _drop_webhook(bot: Bot) -> None:
+    for i in range(6):
         try:
-            await dp.start_polling(bot, drop_pending_updates=True, close_bot_session=False)
-            break
-        except Exception as e:
-            if "Conflict" in str(e):
-                log.warning("409 Conflict — doosra instance, 15s wait")
-                await asyncio.sleep(15)
-            else:
-                log.warning("polling crash: %s — 8s", e)
-                await asyncio.sleep(8)
+            await bot.delete_webhook(drop_pending_updates=True)
+            log.info("webhook dropped")
+            return
+        except Exception as ex:
+            if "409" in str(ex):
+                await asyncio.sleep(3 + i * 2)
+                continue
+            log.warning("delete_webhook: %s", ex)
+            return
+
+
+async def main() -> None:
+    if not config.BOT_TOKEN:
+        raise SystemExit("BOT_TOKEN missing")
+
+    bot = Bot(config.BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    dp = build()
+
+    await storage.init()
+    await harvest.bootstrap()
+    webserver.start()
+    antisleep.start(bot)
+    weekly.start(bot)
+
+    await _drop_webhook(bot)
+    log.info("polling start")
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, SystemExit):
+        pass
